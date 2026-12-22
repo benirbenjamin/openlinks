@@ -89,9 +89,24 @@ function DownloadGateModal({ backupData, onClose }) {
 
   const handleStartDownload = () => {
     setDownloadTriggered(true);
+    const fileName = backupData.fileName || 'database_backup.sql';
+
+    if (backupData.sql) {
+      const blob = new Blob([backupData.sql], { type: 'application/sql;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.setAttribute('download', fileName);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+      return;
+    }
+
     const link = document.createElement('a');
     link.href = backupData.downloadUrl;
-    link.setAttribute('download', backupData.fileName);
+    link.setAttribute('download', fileName);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -251,6 +266,17 @@ function App() {
   const [showDownloadGate, setShowDownloadGate] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
+  // SQL Upload / Import to another Neon database
+  const [targetConnectionUrl, setTargetConnectionUrl] = useState('');
+  const [sqlToImport, setSqlToImport] = useState('');
+  const [sqlFileName, setSqlFileName] = useState('');
+  const [sqlFileSize, setSqlFileSize] = useState(0);
+  const [resetTarget, setResetTarget] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
+  const [importLogs, setImportLogs] = useState('');
+  const [importResult, setImportResult] = useState(null);
+  const [importError, setImportError] = useState('');
+
   // Tool 2: OpenLinks State - Screen Grid Only (Permanently Opened, No Timers)
   const [linksInput, setLinksInput] = useState('');
   const [tabsCount, setTabsCount] = useState(10);
@@ -353,6 +379,82 @@ function App() {
       setTerminalLogs(prev => prev + `[ERROR] ${e.message}\n`);
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  // Load a .sql backup file for uploading into another Neon database
+  const handleSqlFileChange = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    setImportError('');
+    setImportResult(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = String(reader.result || '');
+      setSqlToImport(content);
+      setSqlFileName(file.name);
+      setSqlFileSize(file.size);
+      setImportLogs(`Loaded ${file.name} (${(file.size / 1024).toFixed(2)} KB). Ready to import.\n`);
+    };
+    reader.onerror = () => {
+      setImportError('Failed to read the selected SQL file.');
+    };
+    reader.readAsText(file);
+  };
+
+  const handleUseLastBackupForImport = () => {
+    if (!backupResult || !backupResult.sql) return;
+    const size = backupResult.fileSizeBytes || new Blob([backupResult.sql]).size;
+    setSqlToImport(backupResult.sql);
+    setSqlFileName(backupResult.fileName || 'database_backup.sql');
+    setSqlFileSize(size);
+    setImportError('');
+    setImportResult(null);
+    setImportLogs(`Loaded last exported backup: ${backupResult.fileName || 'database_backup.sql'} (${(size / 1024).toFixed(2)} KB). Ready to import.\n`);
+  };
+
+  // Upload and execute SQL against a target Neon / PostgreSQL database
+  const handleImport = async () => {
+    if (!targetConnectionUrl.trim()) {
+      setImportError('Please enter the target PostgreSQL connection URL.');
+      return;
+    }
+    if (!sqlToImport.trim()) {
+      setImportError('Please upload a .sql file or load your last exported SQL first.');
+      return;
+    }
+    setImportError('');
+    setImportResult(null);
+    setIsImporting(true);
+    setImportLogs(`Connecting to target database and uploading ${sqlFileName || 'SQL backup'} (${(sqlFileSize / 1024).toFixed(2)} KB)...\n`);
+
+    try {
+      const res = await fetch('/api/database/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          connectionString: targetConnectionUrl.trim(),
+          sql: sqlToImport,
+          resetTarget
+        })
+      });
+      const responseText = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(responseText);
+      } catch (parseErr) {
+        throw new Error(responseText.slice(0, 200) || `Server error (${res.status})`);
+      }
+      if (!res.ok || !data || !data.success) {
+        throw new Error(data?.error || `Import failed (${res.status})`);
+      }
+      setImportResult(data);
+      setImportLogs(prev => prev + `[SUCCESS] Imported ${data.statementsExecuted} SQL statements into ${data.database || 'target database'} in ${data.durationMs} ms.\n`);
+    } catch (e) {
+      setImportError(e.message);
+      setImportLogs(prev => prev + `[ERROR] ${e.message}\n`);
+    } finally {
+      setIsImporting(false);
     }
   };
 
@@ -653,6 +755,44 @@ function App() {
               </div>
             )}
 
+            {/* Backup Ready Card */}
+            {backupResult && (
+              <div className="inspector-card">
+                <div className="stats-grid">
+                  <div className="stat-box">
+                    <div className="stat-value" style={{ fontSize: "0.85rem", wordBreak: "break-all" }}>{backupResult.fileName || 'backup.sql'}</div>
+                    <div className="stat-label">SQL File Name</div>
+                  </div>
+                  <div className="stat-box">
+                    <div className="stat-value">{backupResult.fileSize || '0 KB'}</div>
+                    <div className="stat-label">File Size</div>
+                  </div>
+                  <div className="stat-box">
+                    <div className="stat-value">{backupResult.totalTables ?? 0}</div>
+                    <div className="stat-label">Tables</div>
+                  </div>
+                  <div className="stat-box">
+                    <div className="stat-value">{(backupResult.totalRows ?? 0).toLocaleString()}</div>
+                    <div className="stat-label">Records</div>
+                  </div>
+                </div>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    onClick={() => setShowDownloadGate(true)}
+                    className="btn btn-primary">
+                    <i className="fa-solid fa-download"></i> Download SQL File
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUseLastBackupForImport}
+                    className="btn btn-secondary">
+                    <i className="fa-solid fa-cloud-arrow-up"></i> Use This SQL for Import
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Inspection Results Card */}
             {inspectData && (
               <div className="inspector-card">
@@ -688,6 +828,114 @@ function App() {
                 </div>
               </div>
             )}
+
+            {/* -------------------------------------------------------------
+                SQL Upload / Import into Another Neon Database
+               ------------------------------------------------------------- */}
+            <div style={{ marginTop: "2.5rem", paddingTop: "2rem", borderTop: "1px solid rgba(255, 255, 255, 0.08)" }}>
+              <div className="tool-header" style={{ marginBottom: "1rem" }}>
+                <h3 className="tool-title">
+                  <i className="fa-solid fa-cloud-arrow-up" style={{ color: "var(--accent-emerald)" }}></i>
+                  Upload SQL to Another Neon Database
+                </h3>
+                <p className="tool-subtitle">
+                  Upload a downloaded <code>.sql</code> backup (or reuse the SQL you just exported) and execute it against a different Neon / PostgreSQL connection string. Runs in a single transaction so failures roll back safely.
+                </p>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">
+                  <span>Target Neon / PostgreSQL Connection String:</span>
+                  <span style={{ fontSize: "0.75rem", color: "var(--accent-emerald)" }}>
+                    <i className="fa-solid fa-database"></i> Destination database
+                  </span>
+                </label>
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="postgresql://user:password@ep-other-host.aws.neon.tech/neondb?sslmode=require"
+                  value={targetConnectionUrl}
+                  onChange={(e) => setTargetConnectionUrl(e.target.value)}
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">
+                  <span>SQL Backup File (.sql):</span>
+                  {sqlFileName && (
+                    <span style={{ fontSize: "0.75rem", color: "var(--accent-cyan)" }}>
+                      <i className="fa-solid fa-file-code"></i> {sqlFileName} ({(sqlFileSize / 1024).toFixed(2)} KB)
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="file"
+                  accept=".sql,application/sql,text/plain"
+                  className="form-input"
+                  onChange={handleSqlFileChange}
+                  style={{ padding: "0.65rem" }}
+                />
+                {backupResult && backupResult.sql && (
+                  <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="preset-chip"
+                      onClick={handleUseLastBackupForImport}>
+                      <i className="fa-solid fa-arrow-down"></i> Use last exported SQL ({backupResult.fileName})
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <label style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", marginBottom: "1rem", fontSize: "0.85rem", color: "var(--text-secondary)", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={resetTarget}
+                  onChange={(e) => setResetTarget(e.target.checked)}
+                  style={{ marginTop: "0.2rem" }}
+                />
+                <span>
+                  Reset target schemas before import <code>(DROP SCHEMA ... CASCADE)</code> — use only on a dedicated target database.
+                </span>
+              </label>
+
+              {importError && (
+                <div style={{ background: "rgba(239, 68, 68, 0.15)", border: "1px solid rgba(239, 68, 68, 0.3)", padding: "0.75rem 1rem", borderRadius: "var(--radius-md)", color: "#fca5a5", marginBottom: "1rem", fontSize: "0.9rem" }}>
+                  <i className="fa-solid fa-triangle-exclamation"></i> {importError}
+                </div>
+              )}
+
+              {importResult && (
+                <div style={{ background: "rgba(16, 185, 129, 0.15)", border: "1px solid rgba(16, 185, 129, 0.3)", padding: "0.75rem 1rem", borderRadius: "var(--radius-md)", color: "var(--accent-emerald)", marginBottom: "1rem", fontSize: "0.9rem" }}>
+                  <i className="fa-solid fa-circle-check"></i> Imported {importResult.statementsExecuted} statements into {importResult.database} in {importResult.durationMs} ms.
+                </div>
+              )}
+
+              <div className="button-row">
+                <button
+                  type="button"
+                  onClick={handleImport}
+                  disabled={isImporting || !sqlToImport || !targetConnectionUrl.trim()}
+                  className="btn btn-primary">
+                  <i className={`fa-solid ${isImporting ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'}`}></i>
+                  {isImporting ? 'Importing SQL into Target Database...' : 'Upload & Import SQL'} 
+                </button>
+              </div>
+
+              {importLogs && (
+                <div className="terminal-window">
+                  <div className="terminal-header">
+                    <div className="terminal-dots">
+                      <span className="terminal-dot dot-red"></span>
+                      <span className="terminal-dot dot-yellow"></span>
+                      <span className="terminal-dot dot-green"></span>
+                    </div>
+                    <span>SQL Import Console &bull; tools.benix.space</span>
+                  </div>
+                  <div className="terminal-body">{importLogs}</div>
+                </div>
+              )}
+            </div>
           </div>
         )}
 

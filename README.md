@@ -22,6 +22,8 @@
   - Table data batched as multi-row `INSERT` statements with adaptive memory handling for binary/bytea payloads.
   - Secondary indexes and foreign key constraints ordered to prevent cyclic dependency errors on restore.
 - **One-click inspection**: Inspect database schemas, total tables, and row counts before exporting.
+- **SQL Upload & Import**: Upload a downloaded `.sql` backup (or reuse the SQL just exported) and execute it into another Neon/PostgreSQL connection string inside a transaction, with an optional target schema reset.
+- **Serverless-safe**: Dumps are generated in memory and returned directly to the browser, so downloads work on read-only/serverless filesystems.
 
 ### 2. OpenLinks Screen Grid Multi-URL Opener (Permanent Tabs)
 - Integrated from [`benirbenjamin/openlinks`](https://github.com/benirbenjamin/openlinks).
@@ -75,7 +77,8 @@ BenixSpaceTools/
 ├── services/
 │   ├── neonDb.js            # Neon PostgreSQL client, migration tables & stats
 │   ├── openLinksService.js  # Multi-URL verification, latency & history service
-│   └── postgresDumper.js    # PostgreSQL inspector and streamed .sql exporter
+│   ├── postgresDumper.js    # PostgreSQL inspector and in-memory .sql exporter
+│   └── sqlImporter.js       # SQL statement splitter and transactional importer
 ├── package.json             # Express, CORS, pg, compression
 ├── server.js                # Express web server & API routes
 └── README.md                # Documentation
@@ -144,8 +147,9 @@ BenixSpaceTools/
 | `GET` | `/api/tools` | List of active and upcoming developer tools |
 | `GET` | `/api/stats` | Platform statistics (backups, rows, links) |
 | `POST` | `/api/database/inspect` | Inspect table counts, schemas, and version |
-| `POST` | `/api/database/export` | Generate streamed `.sql` backup file |
-| `GET` | `/api/database/download/:token` | Stream the downloadable `.sql` backup |
+| `POST` | `/api/database/export` | Generate `.sql` backup and return it for download |
+| `GET` | `/api/database/download/:token` | Download a recently generated `.sql` backup |
+| `POST` | `/api/database/import` | Execute an uploaded `.sql` dump against a target PostgreSQL/Neon database |
 | `POST` | `/api/links/open` | OpenLinks multi-URL opener with duration |
 | `POST` | `/open-link` | OpenLinks backward-compatible endpoint |
 | `GET` | `/api/links/history` | Recent links history from Neon DB |

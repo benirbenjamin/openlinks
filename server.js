@@ -5,9 +5,9 @@ const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const path = require('path');
-const fs = require('fs');
 const { initNeonDb, recordBackupLog, getPlatformStats } = require('./services/neonDb');
-const { inspectDatabase, generateBackup, getBackupFile } = require('./services/postgresDumper');
+const { inspectDatabase, generateBackup, getStoredBackup } = require('./services/postgresDumper');
+const { importSql } = require('./services/sqlImporter');
 const { processOpenLinks, getRecentLinks } = require('./services/openLinksService');
 
 const app = express();
@@ -16,7 +16,7 @@ const PORT = process.env.PORT || 3000;
 // Middleware
 app.use(compression());
 app.use(cors());
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Serve static frontend files
@@ -161,8 +161,8 @@ app.post('/api/database/export', async (req, res) => {
   try {
     const backup = await generateBackup(connectionString, options || {});
 
-    // Save record to Neon PostgreSQL
-    await recordBackupLog({
+    // Save record to Neon PostgreSQL without delaying the backup response
+    recordBackupLog({
       host: backup.dbHost,
       dbName: backup.dbName,
       tables: backup.totalTables,
@@ -170,12 +170,13 @@ app.post('/api/database/export', async (req, res) => {
       fileSize: backup.fileSizeBytes,
       durationMs: backup.durationMs,
       clientIp
-    });
+    }).catch(() => {});
 
     res.json({
       success: true,
       token: backup.token,
       fileName: backup.fileName,
+      sql: backup.sql,
       fileSize: backup.fileSizeFormatted,
       fileSizeBytes: backup.fileSizeBytes,
       totalTables: backup.totalTables,
@@ -190,18 +191,26 @@ app.post('/api/database/export', async (req, res) => {
 
 app.get('/api/database/download/:token', (req, res) => {
   const { token } = req.params;
-  const requestedFileName = req.query.file || 'database_backup.sql';
-  const filePath = getBackupFile(token);
+  const backup = getStoredBackup(token);
 
-  if (!filePath) {
+  if (!backup) {
     return res.status(404).send('Backup file not found or has expired.');
   }
 
-  res.setHeader('Content-Type', 'application/sql');
-  res.setHeader('Content-Disposition', `attachment; filename="${requestedFileName.replace(/"/g, '')}"`);
-  
-  const fileStream = fs.createReadStream(filePath);
-  fileStream.pipe(res);
+  const requestedFileName = (req.query.file || backup.fileName || 'database_backup.sql').replace(/"/g, '');
+  res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${requestedFileName}"`);
+  res.send(backup.sql);
+});
+
+app.post('/api/database/import', async (req, res) => {
+  const { connectionString, sql, resetTarget } = req.body || {};
+  try {
+    const result = await importSql(connectionString, sql, { resetTarget: !!resetTarget });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
 });
 
 // -------------------------------------------------------------
@@ -254,11 +263,18 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-// Start Server
-app.listen(PORT, async () => {
-  console.log(`======================================================`);
-  console.log(`BenixSpaceTools (tools.benix.space) Server Started!`);
-  console.log(`Local URL: http://localhost:${PORT}`);
-  console.log(`======================================================`);
-  await initNeonDb();
-});
+// Start Server (skip when imported as a serverless handler)
+const isDirectRun = require.main === module ||
+  (require.main && require.main.filename === path.join(__dirname, 'app.js'));
+
+if (isDirectRun) {
+  app.listen(PORT, async () => {
+    console.log(`======================================================`);
+    console.log(`BenixSpaceTools (tools.benix.space) Server Started!`);
+    console.log(`Local URL: http://localhost:${PORT}`);
+    console.log(`======================================================`);
+    await initNeonDb();
+  });
+}
+
+module.exports = app;
