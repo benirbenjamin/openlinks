@@ -63,9 +63,13 @@ function formatPgArray(arr) {
   return `{${parts.join(',')}}`;
 }
 
-function escapeSqlValue(val) {
+function escapeSqlValue(val, columnType = '') {
   if (val === null || val === undefined) {
     return 'NULL';
+  }
+  const normalizedType = String(columnType || '').toLowerCase();
+  if (/\bjsonb?\b/.test(normalizedType) && !normalizedType.includes('[]')) {
+    return `'${JSON.stringify(val).replace(/'/g, "''")}'`;
   }
   if (typeof val === 'boolean') {
     return val ? 'TRUE' : 'FALSE';
@@ -194,6 +198,8 @@ async function generateBackup(connectionString, options = {}, onProgress = null)
 
   try {
     await client.connect();
+    // Empty search_path makes pg_get_expr / pg_get_constraintdef fully qualify names
+    await client.query("SET search_path = '';");
     notify('Connected! Analyzing schemas, sequences, and enums...', 10);
 
     const infoRes = await client.query('SELECT current_database() as db_name, current_user as user_name, version();');
@@ -400,6 +406,13 @@ async function generateBackup(connectionString, options = {}, onProgress = null)
               const parts = [`-- Data for table ${key} (${count} rows)`];
               const cols = Object.keys(dataRes.rows[0]);
               const quotedCols = cols.map(c => `"${c}"`).join(', ');
+              const tableMeta = tablesMap.get(key);
+              const colTypes = {};
+              if (tableMeta) {
+                for (const col of tableMeta.cols) {
+                  colTypes[col.column_name] = col.data_type;
+                }
+              }
 
               // Keep INSERT statements small enough for chunked browser uploads
               const MAX_INSERT_BYTES = 512 * 1024;
@@ -414,7 +427,7 @@ async function generateBackup(connectionString, options = {}, onProgress = null)
               };
 
               for (const row of dataRes.rows) {
-                const tuple = `(${cols.map(c => escapeSqlValue(row[c])).join(', ')})`;
+                const tuple = `(${cols.map(c => escapeSqlValue(row[c], colTypes[c])).join(', ')})`;
                 const tupleBytes = Buffer.byteLength(tuple, 'utf8') + 2;
                 if (batchTuples.length > 0 && (batchTuples.length >= MAX_INSERT_ROWS || batchBytes + tupleBytes > MAX_INSERT_BYTES)) {
                   flushBatch();

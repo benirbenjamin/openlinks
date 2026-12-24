@@ -163,12 +163,540 @@ function isExecutableSqlStatement(stmt) {
   return noBlockComments.trim().length > 0;
 }
 
+function stripLeadingSqlComments(stmt) {
+  let out = stmt;
+  while (true) {
+    const m = /^\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/\s*)/.exec(out);
+    if (!m) break;
+    out = out.slice(m[0].length);
+  }
+  return out;
+}
+
+function unquoteIdentifier(raw) {
+  const s = String(raw || '').trim();
+  if (s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/""/g, '"');
+  }
+  return s;
+}
+
+function quoteIdentifier(name) {
+  return '"' + String(name).replace(/"/g, '""') + '"';
+}
+
+function quoteSqlString(str) {
+  return "'" + String(str).replace(/'/g, "''") + "'";
+}
+
+function parseQualifiedTable(raw) {
+  const m = /^\s*(?:"((?:[^"]|"")+)"|([A-Za-z_][\w$]*))(?:\s*\.\s*(?:"((?:[^"]|"")+)"|([A-Za-z_][\w$]*)))?\s*$/.exec(raw || '');
+  if (!m) return null;
+  const first = m[1] !== undefined ? m[1].replace(/""/g, '"') : m[2];
+  const second = m[3] !== undefined ? m[3].replace(/""/g, '"') : m[4];
+  if (second !== undefined) return { schema: first, table: second };
+  return { schema: 'public', table: first };
+}
+
+function normalizeTableKey(schema, table) {
+  return `${schema || 'public'}.${table}`;
+}
+
+function skipSqlSingleQuoted(sql, start) {
+  const len = sql.length;
+  const prev = start > 0 ? sql[start - 1] : '';
+  const prevPrev = start > 1 ? sql[start - 2] : '';
+  const isEscape = (prev === 'E' || prev === 'e') && !/[A-Za-z0-9_$]/.test(prevPrev);
+  let i = start + 1;
+  while (i < len) {
+    if (isEscape && sql[i] === '\\') { i += 2; continue; }
+    if (sql[i] === "'") {
+      if (sql[i + 1] === "'") { i += 2; continue; }
+      return i + 1;
+    }
+    i++;
+  }
+  return len;
+}
+
+function skipSqlDoubleQuoted(sql, start) {
+  const len = sql.length;
+  let i = start + 1;
+  while (i < len) {
+    if (sql[i] === '"') {
+      if (sql[i + 1] === '"') { i += 2; continue; }
+      return i + 1;
+    }
+    i++;
+  }
+  return len;
+}
+
+function skipSqlBlockComment(sql, start) {
+  const len = sql.length;
+  let i = start + 2;
+  let depth = 1;
+  while (i < len && depth > 0) {
+    if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; }
+    else if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; }
+    else i++;
+  }
+  return i;
+}
+
+function skipSqlDollarQuote(sql, start) {
+  const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(start, start + 128));
+  if (!m) return -1;
+  const tag = m[0];
+  const close = sql.indexOf(tag, start + tag.length);
+  return close === -1 ? sql.length : close + tag.length;
+}
+
+function splitTopLevelComma(text) {
+  const parts = [];
+  const len = text.length;
+  let start = 0;
+  let i = 0;
+  let depth = 0;
+  while (i < len) {
+    const ch = text[i];
+    const next = i + 1 < len ? text[i + 1] : '';
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && text[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') { i = skipSqlBlockComment(text, i); continue; }
+    if (ch === "'") { i = skipSqlSingleQuoted(text, i); continue; }
+    if (ch === '"') { i = skipSqlDoubleQuoted(text, i); continue; }
+    if (ch === '$') {
+      const end = skipSqlDollarQuote(text, i);
+      if (end > i) { i = end; continue; }
+    }
+    if (ch === '(') { depth++; i++; continue; }
+    if (ch === ')') { depth--; i++; continue; }
+    if (ch === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+      i++;
+      continue;
+    }
+    i++;
+  }
+  if (start < len) parts.push(text.slice(start));
+  return parts;
+}
+
+function parseSqlStringLiteral(raw) {
+  let s = String(raw || '').trim();
+  let isEscapeString = false;
+  if (/^[Ee]'/.test(s)) {
+    isEscapeString = true;
+    s = s.slice(1);
+  }
+  if (s.length < 2 || s[0] !== "'" || s[s.length - 1] !== "'") return null;
+  const body = s.slice(1, -1);
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === "'" && body[i + 1] === "'") { out += "'"; i++; continue; }
+    if (isEscapeString && ch === '\\' && i + 1 < body.length) {
+      const n = body[i + 1];
+      if (n === 'n') { out += '\n'; i++; continue; }
+      if (n === 'r') { out += '\r'; i++; continue; }
+      if (n === 't') { out += '\t'; i++; continue; }
+      if (n === 'b') { out += '\b'; i++; continue; }
+      if (n === 'f') { out += '\f'; i++; continue; }
+      if (n === '\\' || n === "'") { out += n; i++; continue; }
+      if (n === 'x' && /^[0-9a-fA-F]{2}/.test(body.slice(i + 2, i + 4))) {
+        out += String.fromCharCode(parseInt(body.slice(i + 2, i + 4), 16));
+        i += 3;
+        continue;
+      }
+      out += n;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parsePgArrayLiteral(text) {
+  let i = 0;
+  const len = text.length;
+  const parseArray = () => {
+    if (text[i] !== '{') throw new Error('not pg array');
+    i++;
+    const arr = [];
+    while (i < len) {
+      while (i < len && /\s/.test(text[i])) i++;
+      if (text[i] === '}') { i++; return arr; }
+      let val;
+      if (text[i] === '{') {
+        val = parseArray();
+      } else if (text[i] === '"') {
+        i++;
+        let s = '';
+        while (i < len) {
+          const c = text[i];
+          if (c === '\\') { s += text[i + 1] || ''; i += 2; continue; }
+          if (c === '"') { i++; break; }
+          s += c;
+          i++;
+        }
+        val = s;
+      } else {
+        const startIdx = i;
+        while (i < len && text[i] !== ',' && text[i] !== '}') i++;
+        const token = text.slice(startIdx, i).trim();
+        if (/^NULL$/i.test(token)) val = null;
+        else if (token === 't') val = true;
+        else if (token === 'f') val = false;
+        else val = token;
+      }
+      arr.push(val);
+      while (i < len && /\s/.test(text[i])) i++;
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] === '}') { i++; return arr; }
+      throw new Error('bad pg array');
+    }
+    throw new Error('unterminated pg array');
+  };
+  if (text[0] !== '{') return undefined;
+  try {
+    const value = parseArray();
+    return i === len ? value : undefined;
+  } catch (e) {
+    return undefined;
+  }
+}
+
+function normalizeJsonRawValue(raw) {
+  const s = String(raw || '').trim();
+  if (/^NULL$/i.test(s)) return raw;
+  if (/^TRUE$/i.test(s)) return "'true'";
+  if (/^FALSE$/i.test(s)) return "'false'";
+  if (/^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) return quoteSqlString(s);
+
+  const decoded = parseSqlStringLiteral(s);
+  if (decoded === null) return raw;
+
+  try {
+    JSON.parse(decoded);
+    return quoteSqlString(decoded);
+  } catch (e) {}
+
+  const trimmed = decoded.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const asArray = parsePgArrayLiteral(trimmed);
+    if (asArray !== undefined) {
+      return quoteSqlString(JSON.stringify(asArray));
+    }
+  }
+  return quoteSqlString(JSON.stringify(decoded));
+}
+
+function parseValueTuples(sql, startIdx) {
+  const len = sql.length;
+  let i = startIdx;
+  let depth = 0;
+  let tupleStart = -1;
+  const tuples = [];
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') { i = skipSqlBlockComment(sql, i); continue; }
+    if (ch === "'") { i = skipSqlSingleQuoted(sql, i); continue; }
+    if (ch === '"') { i = skipSqlDoubleQuoted(sql, i); continue; }
+    if (ch === '$') {
+      const end = skipSqlDollarQuote(sql, i);
+      if (end > i) { i = end; continue; }
+    }
+
+    if (depth === 0) {
+      if (/\s/.test(ch) || ch === ',') { i++; continue; }
+      if (ch === ';') return { tuples, suffix: sql.slice(i) };
+      if (ch === '(') { depth = 1; tupleStart = i; i++; continue; }
+      return { tuples, suffix: sql.slice(i) };
+    }
+
+    if (ch === '(') { depth++; i++; continue; }
+    if (ch === ')') {
+      depth--;
+      i++;
+      if (depth === 0) {
+        tuples.push(sql.slice(tupleStart, i));
+        tupleStart = -1;
+      }
+      continue;
+    }
+    i++;
+  }
+
+  if (depth !== 0 || tuples.length === 0) return null;
+  return { tuples, suffix: '' };
+}
+
+function parseInsertStatement(stmt) {
+  const clean = stripLeadingSqlComments(stmt);
+  const m = /^\s*INSERT\s+INTO\s+((?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*))?)\s*(?:\(([\s\S]*?)\))?\s*VALUES\s*/i.exec(clean);
+  if (!m) return null;
+  const tableRaw = m[1].trim();
+  const table = parseQualifiedTable(tableRaw);
+  if (!table) return null;
+  const columns = m[2] !== undefined ? splitTopLevelComma(m[2]).map(c => unquoteIdentifier(c)).filter(Boolean) : null;
+  const prefix = clean.slice(0, m.index + m[0].length);
+  const parsedTuples = parseValueTuples(clean, m.index + m[0].length);
+  if (!parsedTuples || parsedTuples.tuples.length === 0) return null;
+  return {
+    tableRaw,
+    table,
+    columns,
+    prefix,
+    tuples: parsedTuples.tuples,
+    suffix: parsedTuples.suffix
+  };
+}
+
+function parseTupleValues(tuple) {
+  const inner = tuple.slice(1, -1);
+  return splitTopLevelComma(inner).map(v => v.trim());
+}
+
+function extractSchemaInfo(statements) {
+  const schemas = new Map();
+  const ensure = (key) => {
+    if (!schemas.has(key)) schemas.set(key, { columns: {}, columnOrder: [], primaryKey: [] });
+    return schemas.get(key);
+  };
+
+  for (const rawStmt of statements) {
+    const stmt = stripLeadingSqlComments(rawStmt);
+    const ct = /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*))?)\s*\(([\s\S]*)\)\s*;?\s*$/i.exec(stmt);
+    if (ct) {
+      const table = parseQualifiedTable(ct[1]);
+      if (!table) continue;
+      const info = ensure(normalizeTableKey(table.schema, table.table));
+      for (const defRaw of splitTopLevelComma(ct[2])) {
+        const def = defRaw.trim();
+        if (!def) continue;
+        if (/^(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|EXCLUDE)\b/i.test(def)) {
+          if (/^PRIMARY\s+KEY\s*\(/i.test(def)) {
+            const m = /^PRIMARY\s+KEY\s*\(([^)]*)\)/i.exec(def);
+            if (m) info.primaryKey = splitTopLevelComma(m[1]).map(c => unquoteIdentifier(c)).filter(Boolean);
+          }
+          continue;
+        }
+        const colMatch = /^(?:"((?:[^"]|"")+)"|([A-Za-z_][\w$]*))\s+([\s\S]+)$/.exec(def);
+        if (!colMatch) continue;
+        const colName = colMatch[1] !== undefined ? colMatch[1].replace(/""/g, '"') : colMatch[2];
+        const rest = colMatch[3].trim();
+        const type = rest.split(/\s+(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|CHECK|REFERENCES|GENERATED|COLLATE)\b/i)[0].trim();
+        info.columns[colName] = type;
+        info.columnOrder.push(colName);
+        if (/\bPRIMARY\s+KEY\b/i.test(rest)) info.primaryKey = [colName];
+      }
+      continue;
+    }
+
+    const at = /^\s*ALTER\s+TABLE\s+(?:ONLY\s+)?((?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*))?)\s+ADD\s+(?:CONSTRAINT\s+(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)\s+)?PRIMARY\s+KEY\s*\(([^)]*)\)/i.exec(stmt);
+    if (at) {
+      const table = parseQualifiedTable(at[1]);
+      if (!table) continue;
+      const info = ensure(normalizeTableKey(table.schema, table.table));
+      info.primaryKey = splitTopLevelComma(at[2]).map(c => unquoteIdentifier(c)).filter(Boolean);
+    }
+  }
+  return schemas;
+}
+
+function transformOversizedInsertRow(parsed, columns, tableInfo, vals, maxBatchBytes) {
+  if (!columns || columns.length === 0 || !tableInfo || !tableInfo.primaryKey || tableInfo.primaryKey.length === 0) {
+    return null;
+  }
+
+  const pkIndexes = [];
+  const whereParts = [];
+  for (const pk of tableInfo.primaryKey) {
+    const idx = columns.indexOf(pk);
+    if (idx === -1) return null;
+    pkIndexes.push(idx);
+    whereParts.push(`${quoteIdentifier(pk)} = ${vals[idx]}`);
+  }
+  const whereSql = whereParts.join(' AND ');
+
+  const valueSizes = vals.map(v => sqlUtf8ByteLength(v));
+  let estimated = valueSizes.reduce((a, b) => a + b, 0);
+  const replaceSet = new Set();
+  const ordered = valueSizes.map((size, idx) => ({ size, idx })).sort((a, b) => b.size - a.size);
+
+  for (const item of ordered) {
+    if (item.size > 64 * 1024) {
+      replaceSet.add(item.idx);
+      estimated -= item.size;
+    }
+  }
+  for (const item of ordered) {
+    if (estimated <= maxBatchBytes * 0.5) break;
+    if (!replaceSet.has(item.idx)) {
+      replaceSet.add(item.idx);
+      estimated -= item.size;
+    }
+  }
+  if (replaceSet.size === 0) return null;
+  for (const idx of replaceSet) {
+    if (pkIndexes.includes(idx)) return null;
+  }
+
+  const newVals = vals.slice();
+  const updates = [];
+
+  for (const idx of Array.from(replaceSet).sort((a, b) => a - b)) {
+    const colName = columns[idx];
+    const colType = (tableInfo.columns && tableInfo.columns[colName]) || '';
+    const typeLower = colType.toLowerCase();
+    const rawVal = vals[idx].trim();
+    const qcol = quoteIdentifier(colName);
+
+    const hexMatch = /^E'\\+x([0-9a-fA-F]+)'$/.exec(rawVal);
+    if (hexMatch) {
+      if (typeLower && !/bytea/.test(typeLower)) return null;
+      const hex = hexMatch[1];
+      if (hex.length % 2 !== 0) return null;
+      newVals[idx] = "''::bytea";
+      const chunkSize = 1500000 - (1500000 % 2);
+      for (let p = 0; p < hex.length; p += chunkSize) {
+        const chunk = hex.slice(p, p + chunkSize);
+        updates.push(`UPDATE ${parsed.tableRaw} SET ${qcol} = COALESCE(${qcol}, ''::bytea) || decode('${chunk}', 'hex') WHERE ${whereSql};`);
+      }
+      continue;
+    }
+
+    const b64Match = /^decode\('([A-Za-z0-9+/=]+)',\s*'base64'\)$/i.exec(rawVal);
+    if (b64Match) {
+      if (typeLower && !/bytea/.test(typeLower)) return null;
+      const data = b64Match[1];
+      newVals[idx] = "''::bytea";
+      const chunkSize = 1500000 - (1500000 % 4);
+      for (let p = 0; p < data.length; p += chunkSize) {
+        const chunk = data.slice(p, p + chunkSize);
+        updates.push(`UPDATE ${parsed.tableRaw} SET ${qcol} = COALESCE(${qcol}, ''::bytea) || decode('${chunk}', 'base64') WHERE ${whereSql};`);
+      }
+      continue;
+    }
+
+    const decoded = parseSqlStringLiteral(rawVal);
+    if (decoded !== null && (typeLower === '' || /char|text|citext/.test(typeLower)) && !/jsonb?/.test(typeLower)) {
+      newVals[idx] = "''";
+      const chunkChars = 750000;
+      let pos = 0;
+      while (pos < decoded.length) {
+        let end = Math.min(decoded.length, pos + chunkChars);
+        if (end < decoded.length) {
+          const code = decoded.charCodeAt(end - 1);
+          if (code >= 0xD800 && code <= 0xDBFF) end--;
+        }
+        if (end <= pos) end = Math.min(decoded.length, pos + 1);
+        const chunk = decoded.slice(pos, end);
+        updates.push(`UPDATE ${parsed.tableRaw} SET ${qcol} = COALESCE(${qcol}, '') || ${quoteSqlString(chunk)} WHERE ${whereSql};`);
+        pos = end;
+      }
+      continue;
+    }
+
+    return null;
+  }
+
+  const rowInsert = `${parsed.prefix}(${newVals.join(', ')})${parsed.suffix}`;
+  if (sqlUtf8ByteLength(rowInsert) > maxBatchBytes) return null;
+  return [rowInsert, ...updates];
+}
+
+function processInsertStatement(parsed, tableInfo, maxBatchBytes) {
+  const columns = parsed.columns || (tableInfo ? tableInfo.columnOrder : null);
+  const output = [];
+  const prefixBytes = sqlUtf8ByteLength(parsed.prefix + parsed.suffix);
+
+  const jsonIndexes = [];
+  if (columns && tableInfo && tableInfo.columns) {
+    for (let i = 0; i < columns.length; i++) {
+      const type = tableInfo.columns[columns[i]] || '';
+      if (/\bjsonb?\b/i.test(type) && !/\[\]/.test(type)) {
+        jsonIndexes.push(i);
+      }
+    }
+  }
+
+  let pendingTuples = [];
+  let pendingBytes = prefixBytes;
+  const flushGroup = () => {
+    if (pendingTuples.length === 0) return;
+    output.push(`${parsed.prefix}${pendingTuples.join(',\n')}${parsed.suffix}`);
+    pendingTuples = [];
+    pendingBytes = prefixBytes;
+  };
+
+  for (const originalTuple of parsed.tuples) {
+    let tupleText = originalTuple;
+    let vals = null;
+    let tupleBytes = sqlUtf8ByteLength(originalTuple);
+
+    if (jsonIndexes.length > 0) {
+      vals = parseTupleValues(originalTuple);
+      let changed = false;
+      for (const idx of jsonIndexes) {
+        if (idx >= vals.length) continue;
+        const normalized = normalizeJsonRawValue(vals[idx]);
+        if (normalized !== vals[idx]) {
+          vals[idx] = normalized;
+          changed = true;
+        }
+      }
+      if (changed) {
+        tupleText = `(${vals.join(', ')})`;
+        tupleBytes = sqlUtf8ByteLength(tupleText);
+      }
+    }
+
+    if (prefixBytes + tupleBytes <= maxBatchBytes) {
+      if (pendingTuples.length > 0 && pendingBytes + 2 + tupleBytes > maxBatchBytes) {
+        flushGroup();
+      }
+      pendingTuples.push(tupleText);
+      pendingBytes += 2 + tupleBytes;
+      continue;
+    }
+
+    flushGroup();
+    if (!vals) vals = parseTupleValues(originalTuple);
+
+    const transformed = transformOversizedInsertRow(parsed, columns, tableInfo, vals, maxBatchBytes);
+    if (!transformed) {
+      const sizeMb = ((prefixBytes + tupleBytes) / 1024 / 1024).toFixed(2);
+      throw new Error(`A single row for table ${parsed.tableRaw} is ${sizeMb} MB and could not be split automatically. Make sure the table has a primary key and the oversized column is bytea or text, then retry.`);
+    }
+    output.push(...transformed);
+  }
+
+  flushGroup();
+  return output;
+}
+
 function buildSqlUploadBatches(sql, maxBatchBytes = SQL_UPLOAD_CHUNK_BYTES) {
-  const statements = splitSqlStatements(sql).filter(isExecutableSqlStatement);
-  if (statements.length === 0) {
+  const rawStatements = splitSqlStatements(sql).filter(isExecutableSqlStatement);
+  if (rawStatements.length === 0) {
     throw new Error('SQL content contains no executable statements.');
   }
 
+  const schemaMap = extractSchemaInfo(rawStatements);
   const batches = [];
   let current = [];
   let currentBytes = 0;
@@ -181,16 +709,37 @@ function buildSqlUploadBatches(sql, maxBatchBytes = SQL_UPLOAD_CHUNK_BYTES) {
     }
   };
 
-  for (const stmt of statements) {
+  const addStatement = (stmt) => {
     const size = sqlUtf8ByteLength(stmt) + 1;
     if (size > SQL_UPLOAD_MAX_STATEMENT_BYTES) {
-      throw new Error(`A single SQL statement is ${(size / 1024 / 1024).toFixed(2)} MB, which exceeds the ${(SQL_UPLOAD_MAX_STATEMENT_BYTES / 1024 / 1024).toFixed(1)} MB per-request limit. Export a new SQL backup (smaller chunks) or split that row manually.`);
+      throw new Error(`A single SQL statement is ${(size / 1024 / 1024).toFixed(2)} MB, which exceeds the ${(SQL_UPLOAD_MAX_STATEMENT_BYTES / 1024 / 1024).toFixed(1)} MB per-request limit and could not be split automatically.`);
     }
     if (current.length > 0 && currentBytes + size > maxBatchBytes) {
       flush();
     }
     current.push(stmt);
     currentBytes += size;
+  };
+
+  for (const rawStmt of rawStatements) {
+    const stmt = stripLeadingSqlComments(rawStmt).trim();
+    if (!stmt) continue;
+
+    if (/pg_catalog\.set_config\('search_path',\s*'',\s*false\)/i.test(stmt)) {
+      addStatement('SET search_path = public;');
+      continue;
+    }
+
+    const parsedInsert = parseInsertStatement(stmt);
+    if (parsedInsert) {
+      const tableInfo = schemaMap.get(normalizeTableKey(parsedInsert.table.schema, parsedInsert.table.table)) || null;
+      const expanded = processInsertStatement(parsedInsert, tableInfo, maxBatchBytes);
+      for (const expandedStmt of expanded) {
+        addStatement(expandedStmt);
+      }
+    } else {
+      addStatement(stmt);
+    }
   }
   flush();
 
