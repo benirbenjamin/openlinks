@@ -22,7 +22,7 @@
   - Table data batched as multi-row `INSERT` statements with adaptive memory handling for binary/bytea payloads.
   - Secondary indexes and foreign key constraints ordered to prevent cyclic dependency errors on restore.
 - **One-click inspection**: Inspect database schemas, total tables, and row counts before exporting.
-- **SQL Upload & Import**: Upload a downloaded `.sql` backup (or reuse the SQL just exported) and execute it into another Neon/PostgreSQL connection string inside a transaction, with an optional target schema reset.
+- **SQL Upload & Import**: Upload a downloaded `.sql` backup (or reuse the SQL just exported) and execute it into another Neon/PostgreSQL connection string, with an optional target schema reset. Large dumps are split into safe statement batches client-side with live upload progress to avoid 413 payload limits.
 - **Serverless-safe**: Dumps are generated in memory and returned directly to the browser, so downloads work on read-only/serverless filesystems.
 
 ### 2. OpenLinks Screen Grid Multi-URL Opener (Permanent Tabs)

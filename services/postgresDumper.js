@@ -77,7 +77,7 @@ function escapeSqlValue(val) {
     return `'${val.toISOString()}'`;
   }
   if (Buffer.isBuffer(val)) {
-    return `E'\\\\x${val.toString('hex')}'`;
+    return `decode('${val.toString('base64')}', 'base64')`;
   }
   if (Array.isArray(val)) {
     const literal = formatPgArray(val).replace(/'/g, "''");
@@ -401,20 +401,28 @@ async function generateBackup(connectionString, options = {}, onProgress = null)
               const cols = Object.keys(dataRes.rows[0]);
               const quotedCols = cols.map(c => `"${c}"`).join(', ');
 
-              // Dynamic batch size: single-row inserts for large binary/bytea payloads
-              const hasLargeData = Object.values(dataRes.rows[0]).some(v =>
-                Buffer.isBuffer(v) || (typeof v === 'string' && v.length > 50000)
-              );
-              const batchSize = hasLargeData ? 1 : 100;
+              // Keep INSERT statements small enough for chunked browser uploads
+              const MAX_INSERT_BYTES = 512 * 1024;
+              const MAX_INSERT_ROWS = 100;
+              let batchTuples = [];
+              let batchBytes = 0;
+              const flushBatch = () => {
+                if (batchTuples.length === 0) return;
+                parts.push(`INSERT INTO ${key} (${quotedCols}) VALUES \n${batchTuples.join(',\n')};`);
+                batchTuples = [];
+                batchBytes = 0;
+              };
 
-              for (let b = 0; b < dataRes.rows.length; b += batchSize) {
-                const batch = dataRes.rows.slice(b, b + batchSize);
-                const valueTuples = batch.map(row => {
-                  const rowVals = cols.map(c => escapeSqlValue(row[c])).join(', ');
-                  return `(${rowVals})`;
-                });
-                parts.push(`INSERT INTO ${key} (${quotedCols}) VALUES \n${valueTuples.join(',\n')};`);
+              for (const row of dataRes.rows) {
+                const tuple = `(${cols.map(c => escapeSqlValue(row[c])).join(', ')})`;
+                const tupleBytes = Buffer.byteLength(tuple, 'utf8') + 2;
+                if (batchTuples.length > 0 && (batchTuples.length >= MAX_INSERT_ROWS || batchBytes + tupleBytes > MAX_INSERT_BYTES)) {
+                  flushBatch();
+                }
+                batchTuples.push(tuple);
+                batchBytes += tupleBytes;
               }
+              flushBatch();
               parts.push('');
               tableSql = parts.join('\n');
             }

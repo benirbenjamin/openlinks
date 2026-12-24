@@ -263,6 +263,24 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
+// JSON error handler (including 413 payload too large)
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+    return res.status(413).json({
+      success: false,
+      error: 'Payload too large for a single request. The app uploads SQL in chunks; reload the page and retry.'
+    });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ success: false, error: 'Invalid JSON payload.' });
+  }
+  if (err) {
+    console.error('[Server Error]', err);
+    return res.status(500).json({ success: false, error: err.message || 'Internal server error' });
+  }
+  next();
+});
+
 // Start Server (skip when imported as a serverless handler)
 const isDirectRun = require.main === module ||
   (require.main && require.main.filename === path.join(__dirname, 'app.js'));

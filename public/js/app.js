@@ -61,6 +61,143 @@ function GoogleAdSlot({ slotId = "7034214536", format = "auto", style = { displa
 }
 
 // -------------------------------------------------------------
+// SQL Splitting & Chunked Upload Helpers
+// -------------------------------------------------------------
+const SQL_UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024;
+const SQL_UPLOAD_MAX_STATEMENT_BYTES = 3.8 * 1024 * 1024;
+const SQL_TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function sqlUtf8ByteLength(str) {
+  if (SQL_TEXT_ENCODER) {
+    return SQL_TEXT_ENCODER.encode(str).length;
+  }
+  return unescape(encodeURIComponent(str)).length;
+}
+
+function splitSqlStatements(sql) {
+  const statements = [];
+  const len = sql.length;
+  let start = 0;
+  let i = 0;
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; }
+        else if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; }
+        else i++;
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      const prev = i > 0 ? sql[i - 1] : '';
+      const prevPrev = i > 1 ? sql[i - 2] : '';
+      const isEscapeString = (prev === 'E' || prev === 'e') && !/[A-Za-z0-9_$]/.test(prevPrev);
+      i++;
+      while (i < len) {
+        if (isEscapeString && sql[i] === '\\') { i += 2; continue; }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      i++;
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '$') {
+      const tagMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i, i + 128));
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        i = closeIdx === -1 ? len : closeIdx + tag.length;
+        continue;
+      }
+    }
+
+    if (ch === ';') {
+      const stmt = sql.slice(start, i + 1).trim();
+      if (stmt) statements.push(stmt);
+      start = i + 1;
+      i++;
+      continue;
+    }
+
+    i++;
+  }
+
+  const tail = sql.slice(start).trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+
+function isExecutableSqlStatement(stmt) {
+  const noLineComments = stmt.replace(/--[^\n]*/g, '');
+  const noBlockComments = noLineComments.replace(/\/\*[\s\S]*?\*\//g, '');
+  return noBlockComments.trim().length > 0;
+}
+
+function buildSqlUploadBatches(sql, maxBatchBytes = SQL_UPLOAD_CHUNK_BYTES) {
+  const statements = splitSqlStatements(sql).filter(isExecutableSqlStatement);
+  if (statements.length === 0) {
+    throw new Error('SQL content contains no executable statements.');
+  }
+
+  const batches = [];
+  let current = [];
+  let currentBytes = 0;
+
+  const flush = () => {
+    if (current.length > 0) {
+      batches.push({ sql: current.join('\n'), bytes: currentBytes });
+      current = [];
+      currentBytes = 0;
+    }
+  };
+
+  for (const stmt of statements) {
+    const size = sqlUtf8ByteLength(stmt) + 1;
+    if (size > SQL_UPLOAD_MAX_STATEMENT_BYTES) {
+      throw new Error(`A single SQL statement is ${(size / 1024 / 1024).toFixed(2)} MB, which exceeds the ${(SQL_UPLOAD_MAX_STATEMENT_BYTES / 1024 / 1024).toFixed(1)} MB per-request limit. Export a new SQL backup (smaller chunks) or split that row manually.`);
+    }
+    if (current.length > 0 && currentBytes + size > maxBatchBytes) {
+      flush();
+    }
+    current.push(stmt);
+    currentBytes += size;
+  }
+  flush();
+
+  return batches;
+}
+
+// -------------------------------------------------------------
 // The 3-Ad Video Monetization Download Gate Modal
 // -------------------------------------------------------------
 function DownloadGateModal({ backupData, onClose }) {
@@ -276,6 +413,7 @@ function App() {
   const [importLogs, setImportLogs] = useState('');
   const [importResult, setImportResult] = useState(null);
   const [importError, setImportError] = useState('');
+  const [importProgress, setImportProgress] = useState(null);
 
   // Tool 2: OpenLinks State - Screen Grid Only (Permanently Opened, No Timers)
   const [linksInput, setLinksInput] = useState('');
@@ -426,35 +564,100 @@ function App() {
     setImportError('');
     setImportResult(null);
     setIsImporting(true);
-    setImportLogs(`Connecting to target database and uploading ${sqlFileName || 'SQL backup'} (${(sqlFileSize / 1024).toFixed(2)} KB)...\n`);
+    setImportProgress({ percent: 0, batchIndex: 0, totalBatches: 0, message: 'Preparing SQL statements for chunked upload...' });
+    setImportLogs(`Preparing ${sqlFileName || 'SQL backup'} (${(sqlFileSize / 1024).toFixed(2)} KB) for chunked upload...\n`);
+
+    let completedBatches = 0;
+    let totalBatches = 0;
 
     try {
-      const res = await fetch('/api/database/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          connectionString: targetConnectionUrl.trim(),
-          sql: sqlToImport,
-          resetTarget
-        })
-      });
-      const responseText = await res.text();
-      let data = null;
-      try {
-        data = JSON.parse(responseText);
-      } catch (parseErr) {
-        throw new Error(responseText.slice(0, 200) || `Server error (${res.status})`);
+      // Let the UI paint the preparing state before CPU-heavy statement splitting
+      await new Promise(resolve => setTimeout(resolve, 30));
+
+      const batches = buildSqlUploadBatches(sqlToImport, SQL_UPLOAD_CHUNK_BYTES);
+      totalBatches = batches.length;
+      const totalBytes = batches.reduce((sum, b) => sum + b.bytes, 0) || 1;
+
+      setImportLogs(prev => prev + `Split into ${totalBatches} upload batch(es) (~${(totalBytes / 1024 / 1024).toFixed(2)} MB total).\n`);
+
+      let statementsExecuted = 0;
+      let durationMs = 0;
+      let database = '';
+      let uploadedBytes = 0;
+
+      for (let i = 0; i < totalBatches; i++) {
+        const batch = batches[i];
+        const pctBefore = Math.round((uploadedBytes / totalBytes) * 100);
+        setImportProgress({
+          percent: pctBefore,
+          batchIndex: i,
+          totalBatches,
+          message: `Uploading batch ${i + 1} of ${totalBatches} (${(batch.bytes / 1024 / 1024).toFixed(2)} MB)...`
+        });
+        setImportLogs(prev => prev + `Uploading batch ${i + 1}/${totalBatches}...\n`);
+
+        const res = await fetch('/api/database/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            connectionString: targetConnectionUrl.trim(),
+            sql: batch.sql,
+            resetTarget: i === 0 ? resetTarget : false
+          })
+        });
+        const responseText = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(responseText);
+        } catch (parseErr) {
+          if (res.status === 413) {
+            throw new Error('Upload batch is still too large for the server (413). Please re-export a fresh SQL backup from this updated app and try again.');
+          }
+          throw new Error(responseText.slice(0, 200) || `Server error (${res.status})`);
+        }
+        if (!res.ok || !data || !data.success) {
+          throw new Error(data?.error || `Import failed on batch ${i + 1}/${totalBatches} (${res.status})`);
+        }
+
+        completedBatches = i + 1;
+        statementsExecuted += data.statementsExecuted || 0;
+        durationMs += data.durationMs || 0;
+        database = data.database || database;
+        uploadedBytes += batch.bytes;
+        const pct = Math.min(99, Math.round((uploadedBytes / totalBytes) * 100));
+
+        setImportLogs(prev => prev + `[${i + 1}/${totalBatches}] Executed ${data.statementsExecuted} statements in ${data.durationMs} ms.\n`);
+        setImportProgress({
+          percent: pct,
+          batchIndex: i + 1,
+          totalBatches,
+          message: `Completed batch ${i + 1} of ${totalBatches} (${pct}%)`
+        });
+
+        // Yield to the browser so the progress bar updates between batches
+        await new Promise(resolve => setTimeout(resolve, 20));
       }
-      if (!res.ok || !data || !data.success) {
-        throw new Error(data?.error || `Import failed (${res.status})`);
-      }
-      setImportResult(data);
-      setImportLogs(prev => prev + `[SUCCESS] Imported ${data.statementsExecuted} SQL statements into ${data.database || 'target database'} in ${data.durationMs} ms.\n`);
+
+      const result = {
+        success: true,
+        database,
+        statementsExecuted,
+        durationMs,
+        batches: totalBatches
+      };
+      setImportResult(result);
+      setImportProgress({ percent: 100, batchIndex: totalBatches, totalBatches, message: 'Upload complete!' });
+      setImportLogs(prev => prev + `[SUCCESS] Imported ${statementsExecuted} SQL statements into ${database || 'target database'} across ${totalBatches} batch(es) in ${(durationMs / 1000).toFixed(2)} s.\n`);
     } catch (e) {
-      setImportError(e.message);
-      setImportLogs(prev => prev + `[ERROR] ${e.message}\n`);
+      let message = e.message;
+      if (completedBatches > 0 && completedBatches < totalBatches) {
+        message = `${message} (${completedBatches} of ${totalBatches} batches were already applied; enable "Reset target schemas" and retry.)`;
+      }
+      setImportError(message);
+      setImportLogs(prev => prev + `[ERROR] ${message}\n`);
     } finally {
       setIsImporting(false);
+      setImportProgress(null);
     }
   };
 
@@ -839,7 +1042,7 @@ function App() {
                   Upload SQL to Another Neon Database
                 </h3>
                 <p className="tool-subtitle">
-                  Upload a downloaded <code>.sql</code> backup (or reuse the SQL you just exported) and execute it against a different Neon / PostgreSQL connection string. Runs in a single transaction so failures roll back safely.
+                  Upload a downloaded <code>.sql</code> backup (or reuse the SQL you just exported) and execute it against a different Neon / PostgreSQL connection string. Large dumps are split into safe batches and uploaded with live progress; each batch runs in a transaction.
                 </p>
               </div>
 
@@ -905,9 +1108,31 @@ function App() {
                 </div>
               )}
 
+              {isImporting && importProgress && (
+                <div style={{ marginBottom: "1rem" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "0.85rem", color: "var(--text-secondary)", marginBottom: "0.45rem", gap: "0.75rem" }}>
+                    <span>
+                      <i className="fa-solid fa-spinner fa-spin" style={{ color: "var(--accent-cyan)", marginRight: "0.4rem" }}></i>
+                      {importProgress.message}
+                    </span>
+                    <span style={{ fontWeight: 800, color: "var(--accent-cyan)", fontFamily: "var(--font-mono)" }}>
+                      {importProgress.percent || 0}%
+                    </span>
+                  </div>
+                  <div style={{ width: "100%", height: "8px", background: "rgba(255,255,255,0.08)", borderRadius: "999px", overflow: "hidden" }}>
+                    <div style={{ width: `${importProgress.percent || 0}%`, height: "100%", background: "var(--gradient-brand)", transition: "width 0.25s ease" }}></div>
+                  </div>
+                  {importProgress.totalBatches > 0 && (
+                    <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.35rem" }}>
+                      Batch {Math.min(importProgress.batchIndex + 1, importProgress.totalBatches)} of {importProgress.totalBatches}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {importResult && (
                 <div style={{ background: "rgba(16, 185, 129, 0.15)", border: "1px solid rgba(16, 185, 129, 0.3)", padding: "0.75rem 1rem", borderRadius: "var(--radius-md)", color: "var(--accent-emerald)", marginBottom: "1rem", fontSize: "0.9rem" }}>
-                  <i className="fa-solid fa-circle-check"></i> Imported {importResult.statementsExecuted} statements into {importResult.database} in {importResult.durationMs} ms.
+                  <i className="fa-solid fa-circle-check"></i> Imported {importResult.statementsExecuted} statements into {importResult.database} across {importResult.batches} batch(es) in {importResult.durationMs} ms.
                 </div>
               )}
 
@@ -918,7 +1143,7 @@ function App() {
                   disabled={isImporting || !sqlToImport || !targetConnectionUrl.trim()}
                   className="btn btn-primary">
                   <i className={`fa-solid ${isImporting ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'}`}></i>
-                  {isImporting ? 'Importing SQL into Target Database...' : 'Upload & Import SQL'} 
+                  {isImporting ? `Importing SQL... ${importProgress ? (importProgress.percent || 0) : 0}%` : 'Upload & Import SQL'}
                 </button>
               </div>
 
